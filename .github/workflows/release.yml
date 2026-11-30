@@ -1,0 +1,243 @@
+name: Build and Publish Arch Package
+
+on:
+  schedule:
+    # Check upstream releases every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild of current version (increments pkgrel if already released)'
+        required: false
+        type: boolean
+        default: false
+      target_version:
+        description: 'Optional upstream version without leading v (e.g. 3.7.1). Leave empty for latest release.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: globalprotect-openconnect-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: yuezk/GlobalProtect-openconnect
+  PKG_NAME: globalprotect-openconnect
+
+jobs:
+  check:
+    name: Check Upstream Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+      pkgver: ${{ steps.detect.outputs.pkgver }}
+      pkgrel: ${{ steps.detect.outputs.pkgrel }}
+      needs_commit: ${{ steps.detect.outputs.needs_commit }}
+      tag_name: ${{ steps.detect.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect upstream release and build state
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TARGET_VERSION: ${{ inputs.target_version }}
+          INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_PKGVER="$(grep -E '^pkgver=' PKGBUILD | head -n1 | cut -d= -f2 | tr -d "'\"")"
+          CURRENT_PKGREL="$(grep -E '^pkgrel=' PKGBUILD | head -n1 | cut -d= -f2 | tr -d "'\"")"
+
+          if [ -n "${INPUT_TARGET_VERSION}" ]; then
+            TARGET_VERSION="${INPUT_TARGET_VERSION#v}"
+          else
+            LATEST_TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+            TARGET_VERSION="${LATEST_TAG#v}"
+          fi
+
+          if [ -z "${TARGET_VERSION}" ]; then
+            echo "ERROR: Could not determine upstream version." >&2
+            exit 1
+          fi
+
+          CURRENT_TAG="v${CURRENT_PKGVER}-${CURRENT_PKGREL}"
+          RELEASE_EXISTS="false"
+          if gh release view "${CURRENT_TAG}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          echo "Current PKGBUILD: ${CURRENT_PKGVER}-${CURRENT_PKGREL} (release exists: ${RELEASE_EXISTS})"
+          echo "Target upstream:  ${TARGET_VERSION}"
+
+          SHOULD_BUILD="false"
+          NEW_PKGVER="${CURRENT_PKGVER}"
+          NEW_PKGREL="${CURRENT_PKGREL}"
+          NEEDS_COMMIT="false"
+
+          if [ "${TARGET_VERSION}" != "${CURRENT_PKGVER}" ]; then
+            SHOULD_BUILD="true"
+            NEW_PKGVER="${TARGET_VERSION}"
+            NEW_PKGREL="1"
+            NEEDS_COMMIT="true"
+            echo "Decision: New upstream version detected (${CURRENT_PKGVER} -> ${NEW_PKGVER})."
+          elif [ "${RELEASE_EXISTS}" = "false" ]; then
+            SHOULD_BUILD="true"
+            NEW_PKGVER="${CURRENT_PKGVER}"
+            NEW_PKGREL="${CURRENT_PKGREL}"
+            NEEDS_COMMIT="false"
+            echo "Decision: Initial release for ${CURRENT_TAG} not yet published."
+          elif [ "${INPUT_FORCE_REBUILD}" = "true" ]; then
+            SHOULD_BUILD="true"
+            NEW_PKGVER="${CURRENT_PKGVER}"
+            NEW_PKGREL="$((CURRENT_PKGREL + 1))"
+            NEEDS_COMMIT="true"
+            echo "Decision: Force rebuild requested (${CURRENT_PKGVER}-${CURRENT_PKGREL} -> ${NEW_PKGVER}-${NEW_PKGREL})."
+          else
+            echo "Decision: Already up to date at ${CURRENT_TAG}. Nothing to do."
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "pkgver=${NEW_PKGVER}"
+            echo "pkgrel=${NEW_PKGREL}"
+            echo "needs_commit=${NEEDS_COMMIT}"
+            echo "tag_name=v${NEW_PKGVER}-${NEW_PKGREL}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build Arch x86_64 Package
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build package inside Arch Linux container
+        env:
+          PKGVER: ${{ needs.check.outputs.pkgver }}
+          PKGREL: ${{ needs.check.outputs.pkgrel }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+            -v "${GITHUB_WORKSPACE}/out:/out" \
+            -e PKGVER="${PKGVER}" \
+            -e PKGREL="${PKGREL}" \
+            -e REPO_NAME="${PKG_NAME}" \
+            -e PACKAGER="${{ vars.PACKAGER || format('{0} <{0}@users.noreply.github.com>', github.repository_owner) }}" \
+            -e GITHUB_REPOSITORY="${GITHUB_REPOSITORY}" \
+            -e GITHUB_REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER}" \
+            -e GPG_PRIVATE_KEY="${GPG_PRIVATE_KEY}" \
+            -e GPG_PASSPHRASE="${GPG_PASSPHRASE}" \
+            archlinux:base-devel \
+            bash /workspace/scripts/ci-build.sh
+
+      - name: Upload built package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: out/pkg/*
+          retention-days: 7
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: out/site
+
+  release:
+    name: Update PKGBUILD & Publish Release
+    needs: [check, build]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-package
+          path: dist
+
+      - name: Commit updated PKGBUILD
+        if: needs.check.outputs.needs_commit == 'true'
+        env:
+          PKGVER: ${{ needs.check.outputs.pkgver }}
+          PKGREL: ${{ needs.check.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=${PKGREL}/" PKGBUILD
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet PKGBUILD; then
+            git add PKGBUILD
+            git commit -m "chore: update ${PKG_NAME} to ${PKGVER}-${PKGREL}"
+            git push origin HEAD:main
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKGVER: ${{ needs.check.outputs.pkgver }}
+          PKGREL: ${{ needs.check.outputs.pkgrel }}
+          TAG_NAME: ${{ needs.check.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          REPO_SLUG="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_SLUG}"
+
+          NOTES=$(cat <<EOF
+          Arch Linux \`x86_64\` package built from source from upstream release [v${PKGVER}](https://github.com/${UPSTREAM_REPO}/releases/tag/v${PKGVER}).
+
+          ### Pacman repository
+          \`\`\`ini
+          [${PKG_NAME}]
+          SigLevel = Optional TrustAll
+          Server = ${PAGES_URL}/\$arch
+          \`\`\`
+
+          ### Direct install
+          Download the \`.pkg.tar.zst\` asset below and install with \`sudo pacman -U <file>\`.
+          EOF
+          )
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/* --clobber
+          else
+            gh release create "${TAG_NAME}" dist/* \
+              --title "${PKG_NAME} ${PKGVER}-${PKGREL}" \
+              --notes "${NOTES}"
+          fi
+
+  deploy-pages:
+    name: Deploy Pacman Repository to GitHub Pages
+    needs: [check, build]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

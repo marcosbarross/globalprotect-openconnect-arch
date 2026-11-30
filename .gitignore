@@ -1,0 +1,11 @@
+pkg/
+src/
+*.pkg.tar.*
+*.tar.gz
+*.tar.xz
+*.db
+*.db.*
+*.files
+*.files.*
+*.sig
+*.sha256
