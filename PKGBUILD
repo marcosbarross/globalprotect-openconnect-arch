@@ -2,7 +2,7 @@
 # Upstream: https://github.com/yuezk/GlobalProtect-openconnect
 
 pkgname=globalprotect-openconnect
-pkgver=3.7.1
+pkgver=3.8.0
 pkgrel=1
 pkgdesc="A GUI client for GlobalProtect VPN, based on OpenConnect, supports the SSO authentication method."
 arch=('x86_64')
